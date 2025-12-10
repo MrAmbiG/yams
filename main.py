@@ -1,16 +1,18 @@
 import sys
+import os
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QVBoxLayout, QWidget,
                              QToolBar, QLabel, QLineEdit, QSizePolicy, QStyle,
                              QToolButton, QStackedWidget, QPushButton, QFormLayout,
                              QMessageBox, QHBoxLayout, QListWidget)
-from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QAction, QFont
+from PyQt6.QtCore import Qt, QSize, QProcess
+from PyQt6.QtGui import QAction, QFont, QIcon
 import database
 
 # Import settings pages
 from settings.general import GeneralSettings
 from settings.users import UsersSettings
 from settings.libraries import LibrariesSettings
+from home import HomePage
 
 class SettingsPage(QWidget):
     def __init__(self):
@@ -170,6 +172,10 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("yams")
         self.resize(1000, 700)
 
+        # Navigation History Stacks
+        self.history_back = [] # Stores (widget_instance, data_dict)
+        self.history_forward = []
+
         # Apply Dark Theme (Plex-like)
         self.setStyleSheet("""
             QMainWindow {
@@ -178,7 +184,7 @@ class MainWindow(QMainWindow):
             QToolBar {
                 background-color: #282a2d;
                 border-bottom: 1px solid #3e4144;
-                spacing: 10px;
+                spacing: 8px; /* Slightly tighter pacing */
                 padding: 10px;
             }
             QLineEdit {
@@ -203,6 +209,21 @@ class MainWindow(QMainWindow):
                 border-radius: 4px;
                 color: #ffffff;
             }
+            /* Nav Buttons */
+            QToolButton#NavButton {
+                color: #e0e0e0;
+                background-color: transparent;
+                border: none;
+                padding: 5px;
+                border-radius: 4px;
+            }
+            QToolButton#NavButton:disabled {
+                color: #555; /* Dimmed when disabled */
+            }
+            QToolButton#NavButton:hover {
+                background-color: #3e4144;
+                color: #ffffff;
+            }
             QMessageBox {
                 background-color: #282a2d;
                 color: #e0e0e0;
@@ -215,6 +236,7 @@ class MainWindow(QMainWindow):
         # --- Top Navigation Bar ---
         toolbar = QToolBar("Main Toolbar")
         toolbar.setMovable(False)
+        toolbar.setIconSize(QSize(20, 20)) # Ensure standard icon size
         self.addToolBar(Qt.ToolBarArea.TopToolBarArea, toolbar)
 
         # Left Spacer
@@ -222,18 +244,55 @@ class MainWindow(QMainWindow):
         spacer_left.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         toolbar.addWidget(spacer_left)
 
-        # Brand "yams"
+        # Back Button (Icon)
+        self.back_btn = QToolButton()
+        self.back_btn.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_ArrowBack))
+        self.back_btn.setObjectName("NavButton")
+        self.back_btn.setToolTip("Back")
+        self.back_btn.clicked.connect(self.go_back)
+        self.back_btn.setEnabled(False)
+        toolbar.addWidget(self.back_btn)
+
+        # Forward Button (Icon)
+        self.forward_btn = QToolButton()
+        self.forward_btn.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_ArrowForward))
+        self.forward_btn.setObjectName("NavButton")
+        self.forward_btn.setToolTip("Forward")
+        self.forward_btn.clicked.connect(self.go_forward)
+        self.forward_btn.setEnabled(False)
+        toolbar.addWidget(self.forward_btn)
+
+        # Refresh Button (Icon)
+        self.refresh_btn = QToolButton()
+        self.refresh_btn.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_BrowserReload))
+        self.refresh_btn.setObjectName("NavButton")
+        self.refresh_btn.setToolTip("Refresh")
+        self.refresh_btn.clicked.connect(self.refresh_current_view)
+        toolbar.addWidget(self.refresh_btn)
+
+        # Loading Indicator (Hidden by default)
+        self.loading_indicator = QLabel("⟳")
+        self.loading_indicator.setStyleSheet("""
+            color: #e5a00d;
+            font-size: 18px;
+            font-weight: bold;
+            margin-left: 5px;
+        """)
+        self.loading_indicator.setVisible(False)
+        toolbar.addWidget(self.loading_indicator)
+
+        # Brand "yams" (Acts as Home)
         brand_label = QLabel("yams")
         brand_label.setStyleSheet("""
             font-family: 'Segoe Script', 'Brush Script MT', 'Lucida Handwriting', cursive;
-            font-size: 14px;
+            font-size: 16px;
             font-weight: bold;
             color: #e5a00d;
-            margin-right: 5px;
+            margin-left: 10px;
+            margin-right: 15px;
         """)
-        # Make brand clickable to go home
         brand_label.setCursor(Qt.CursorShape.PointingHandCursor)
-        brand_label.mousePressEvent = self.go_home
+        brand_label.mousePressEvent = self.go_home_click
         toolbar.addWidget(brand_label)
 
         # Search Bar
@@ -244,7 +303,7 @@ class MainWindow(QMainWindow):
 
         # Settings Button (Unicode Gear)
         settings_btn = QToolButton()
-        settings_btn.setText("⚙") # VS Code/Web style gear: ⚙ or 🔧
+        settings_btn.setText("⚙")
         settings_btn.setObjectName("SettingsButton")
         settings_btn.setToolTip("Settings")
         settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -269,12 +328,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.stacked_widget)
 
         # -- Page 1: Home --
-        self.home_page = QWidget()
-        home_layout = QVBoxLayout(self.home_page)
-        placeholder_label = QLabel("Welcome to Yams")
-        placeholder_label.setStyleSheet("color: #e0e0e0; font-size: 18px;")
-        placeholder_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        home_layout.addWidget(placeholder_label)
+        self.home_page = HomePage()
 
         # -- Page 2: Settings --
         self.settings_page = SettingsPage()
@@ -288,27 +342,106 @@ class MainWindow(QMainWindow):
         self.stacked_widget.addWidget(self.create_user_page)
 
         # Show Home by default
+        self.current_page = self.home_page
         self.stacked_widget.setCurrentWidget(self.home_page)
 
+    def navigate_to(self, widget, add_to_history=True):
+        if self.current_page == widget:
+            return
+
+        if add_to_history:
+            self.history_back.append(self.current_page)
+            # Clear forward history on new navigation
+            self.history_forward.clear()
+
+        self.current_page = widget
+        self.stacked_widget.setCurrentWidget(widget)
+        self.update_nav_buttons()
+
+    def go_back(self):
+        if self.history_back:
+            # Push current to forward
+            self.history_forward.append(self.current_page)
+            # Pop previous
+            prev_widget = self.history_back.pop()
+
+            self.current_page = prev_widget
+            self.stacked_widget.setCurrentWidget(prev_widget)
+            self.update_nav_buttons()
+
+    def go_forward(self):
+        if self.history_forward:
+            # Push current to back
+            self.history_back.append(self.current_page)
+            # Pop next
+            next_widget = self.history_forward.pop()
+
+            self.current_page = next_widget
+            self.stacked_widget.setCurrentWidget(next_widget)
+            self.update_nav_buttons()
+
+    def update_nav_buttons(self):
+        self.back_btn.setEnabled(len(self.history_back) > 0)
+        self.forward_btn.setEnabled(len(self.history_forward) > 0)
+
+    def refresh_current_view(self):
+        # Trigger async scan via separate process (non-blocking GUI)
+        if not hasattr(self, 'scan_process'):
+             self.scan_process = QProcess()
+             self.scan_process.finished.connect(self.on_scan_finished)
+
+        if self.scan_process.state() == QProcess.ProcessState.NotRunning:
+             print("Starting background scan process...")
+             self.loading_indicator.setVisible(True)
+
+             # Run scanner.py using the same python interpreter
+             scanner_script = os.path.join(os.path.dirname(__file__), 'scanner.py')
+             self.scan_process.start(sys.executable, [scanner_script])
+        else:
+             print("Scan process already running.")
+
+    def on_scan_finished(self, exitCode, exitStatus): # Modified to accept exitCode and exitStatus
+        print(f"Scan process finished with exit code {exitCode} and status {exitStatus}, refreshing views.")
+        self.loading_indicator.setVisible(False)
+
+        if self.current_page == self.settings_page:
+            self.settings_page.refresh_users_list()
+            self.settings_page.libs_page.refresh_libs_list()
+
+        # If on home page, reloading current page would be good
+        if isinstance(self.current_page, HomePage):
+            # Hack: toggle page to force redraw if needed, or implement refresh in HomePage
+            # For now, this is enough since the DB is updated.
+            pass
+
+    # -- Nav Handlers --
+
+    def go_home_click(self, event):
+        self.navigate_to(self.home_page)
+
     def go_home(self, event):
-        self.stacked_widget.setCurrentWidget(self.home_page)
+        self.navigate_to(self.home_page)
 
     def handle_settings_click(self):
         if database.user_exists():
             self.go_actual_settings()
         else:
-            self.stacked_widget.setCurrentWidget(self.create_user_page)
+            self.navigate_to(self.create_user_page)
 
     def go_actual_settings(self):
         self.settings_page.refresh_users_list()
         self.settings_page.libs_page.refresh_libs_list()
-        self.stacked_widget.setCurrentWidget(self.settings_page)
+        self.navigate_to(self.settings_page)
 
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
 
     window = MainWindow()
+
+    # Start scan in background after window load
+    window.refresh_current_view()
+
     window.show()
 
     sys.exit(app.exec())
